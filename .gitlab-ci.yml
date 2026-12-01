@@ -20,7 +20,7 @@ stages:
   - release
 
 default:
-  image: node:20
+  image: node:24
 
 variables:
   PACKAGE_NAME: sftp-sync-maintained
