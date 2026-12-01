@@ -1,0 +1,89 @@
+# Build & publish a GitLab Release on every push to `main`.
+#
+# The version comes from package.json. If tag v<version> does not exist yet, the pipeline:
+#   1. builds the .vsix,
+#   2. uploads it to this project's Generic Package Registry,
+#   3. creates tag v<version> + a GitLab Release (notes taken from CHANGELOG.md)
+#      with the .vsix linked as a release asset.
+# If the tag already exists (e.g. a docs-only merge into main), the release step is skipped.
+#
+# To release: bump "version" in package.json, add a "## <version> - <date>" section to
+# CHANGELOG.md, and merge develop into main.
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "web"
+
+stages:
+  - build
+  - release
+
+default:
+  image: node:20
+
+variables:
+  PACKAGE_NAME: sftp-sync-maintained
+
+build:
+  stage: build
+  cache:
+    key:
+      files: [package-lock.json]
+    paths: [.npm/]
+  script:
+    - npm ci --cache .npm --prefer-offline
+    - npx --yes @vscode/vsce package
+    - VERSION=$(node -p "require('./package.json').version")
+    - echo "VERSION=$VERSION" > release.env
+    - |
+      if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+        echo "Tag v$VERSION already exists - release will be skipped."
+        echo "RELEASE_EXISTS=true" >> release.env
+      else
+        echo "RELEASE_EXISTS=false" >> release.env
+      fi
+    - awk -v v="## $VERSION " 'index($0,v)==1{f=1;print;next} /^## /&&f{f=0} f' CHANGELOG.md > RELEASE_NOTES.md
+    - echo "--- release notes ---"; cat RELEASE_NOTES.md
+  artifacts:
+    paths:
+      - "*.vsix"
+      - RELEASE_NOTES.md
+    reports:
+      dotenv: release.env
+    expire_in: 30 days
+
+release:
+  stage: release
+  needs: [build]
+  script:
+    - |
+      if [ "$RELEASE_EXISTS" = "true" ]; then
+        echo "Release v$VERSION already exists, nothing to do."
+        exit 0
+      fi
+    - FILE="$PACKAGE_NAME-$VERSION.vsix"
+    - test -f "$FILE" || { echo "Expected $FILE was not built"; exit 1; }
+    - PKG_URL="$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/$PACKAGE_NAME/$VERSION/$FILE"
+    - 'curl --fail-with-body --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$FILE" "$PKG_URL"'
+    - |
+      node -e '
+        const fs = require("fs");
+        const [tag, ref, file, url] = process.argv.slice(1);
+        let notes = fs.readFileSync("RELEASE_NOTES.md", "utf8").trim();
+        if (!notes) notes = "Release " + tag;
+        fs.writeFileSync("release.json", JSON.stringify({
+          name: tag,
+          tag_name: tag,
+          ref,
+          description: notes,
+          assets: { links: [{ name: file, url, direct_asset_path: "/" + file, link_type: "package" }] },
+        }));
+      ' "v$VERSION" "$CI_COMMIT_SHA" "$FILE" "$PKG_URL"
+    - >
+      curl --fail-with-body --request POST
+      --header "JOB-TOKEN: $CI_JOB_TOKEN"
+      --header "Content-Type: application/json"
+      --data @release.json
+      "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases"
+    - echo "Published $CI_PROJECT_URL/-/releases/v$VERSION"
